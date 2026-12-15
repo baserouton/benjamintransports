@@ -240,7 +240,7 @@ export async function createRentalHandler(
   }
   const { valorDiaria, ...rest } = data;
   const valorAluguel = rentalTotalFromDaily(valorDiaria, data.dataRetirada, data.dataSaida);
-  const id = await insertRental({ ...rest, valorAluguel });
+  const id = await insertRental({ ...rest, valorAluguel, valorDiaria });
   await insertActivityLog({
     usuario: session.login,
     acao: `Registrou locação ${id.slice(0, 6)} (${data.dataRetirada} → ${data.dataSaida})`,
@@ -296,14 +296,24 @@ export async function signRentalContractHandler(data: { id: string; assinaturaUr
 export async function deliverRentalHandler(data: {
   id: string;
   inspection: InspectionOut;
+  pagarAgora: boolean;
 }) {
   const session = await requireSession();
-  const result = await deliverRental(data.id, data.inspection, session.login);
+  const result = await deliverRental(data.id, data.inspection, session.login, data.pagarAgora);
   await insertActivityLog({
     usuario: session.login,
-    acao: `Marcou locação ${data.id.slice(0, 6)} como entregue (km ${data.inspection.km}) · cupom ${result.coupon.codigo}`,
+    acao: result.coupon
+      ? `Marcou locação ${data.id.slice(0, 6)} como entregue (km ${data.inspection.km}) · ${
+          data.pagarAgora ? "pago na retirada" : "pagamento na volta"
+        } · cupom ${result.coupon.codigo}`
+      : `Marcou locação ${data.id.slice(0, 6)} como entregue (km ${data.inspection.km}) · pagamento na volta`,
     categoria: "locacao",
-    detalhes: { id: data.id, couponId: result.coupon.id, codigo: result.coupon.codigo },
+    detalhes: {
+      id: data.id,
+      pagarAgora: data.pagarAgora,
+      couponId: result.coupon?.id ?? null,
+      codigo: result.coupon?.codigo ?? null,
+    },
   });
   return { ok: true, coupon: result.coupon };
 }
@@ -336,9 +346,21 @@ export async function renewRentalHandler(data: {
   return result;
 }
 
-export async function returnRentalHandler(data: { id: string; inspection: InspectionIn }) {
+export async function returnRentalHandler(data: {
+  id: string;
+  inspection: InspectionIn;
+  dataCorreta: boolean;
+  dataSaidaReal?: string;
+  valorAluguelAjustado?: number;
+  confirmarPagamento: boolean;
+}) {
   const session = await requireSession();
-  const result = await returnRental(data.id, data.inspection, session.login);
+  const result = await returnRental(data.id, data.inspection, session.login, {
+    dataCorreta: data.dataCorreta,
+    dataSaidaReal: data.dataSaidaReal,
+    valorAluguelAjustado: data.valorAluguelAjustado,
+    confirmarPagamento: data.confirmarPagamento,
+  });
   await insertActivityLog({
     usuario: session.login,
     acao: result.coupon

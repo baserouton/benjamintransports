@@ -3,11 +3,14 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import {
   buildDeliveryCouponDraft,
   buildRenewalCouponDraft,
-  buildReturnFeeCouponDraft,
+  buildReturnSettlementCouponDraft,
   buildTranslatoCouponDraft,
 } from "@/domain/coupon";
 import {
   TRANSFER_SERVICE_TYPE_LABELS,
+  rentalAmountDueNow,
+  rentalDailyRate,
+  rentalTotalFromDaily,
   type ActivityLog,
   type Client,
   type Coupon,
@@ -53,6 +56,37 @@ function usdColumns(snap: UsdSnapshot) {
     cotacaoEm: snap.cotacaoEm,
     cotacaoFonte: snap.cotacaoFonte,
   };
+}
+
+function roundMoney(value: number) {
+  return Math.round(value * 100) / 100;
+}
+
+async function bookIncome(
+  tx: DbTx,
+  input: {
+    data: string;
+    descricao: string;
+    valor: number;
+    moeda: Rental["moeda"];
+    categoria: FinanceCategory;
+    veiculoId: string;
+    rates: Awaited<ReturnType<typeof getUsdRates>>;
+  },
+) {
+  if (!(input.valor > 0)) return;
+  await tx.insert(financeEntries).values({
+    id: randomUUID(),
+    data: input.data,
+    descricao: input.descricao,
+    valor: input.valor,
+    moeda: input.moeda,
+    tipo: "entrada",
+    categoria: input.categoria,
+    manual: false,
+    veiculoId: input.veiculoId,
+    ...usdColumns(applyUsdRates(input.valor, input.moeda, input.rates)),
+  });
 }
 
 const formatDateTime = (value: Date | string) =>
@@ -132,6 +166,10 @@ function couponRental(row: typeof rentals.$inferSelect): Rental {
     contratoAssinadoEm: row.contratoAssinadoEm
       ? formatDateTime(row.contratoAssinadoEm)
       : undefined,
+    valorDiaria: row.valorDiaria ?? undefined,
+    pagamentoStatus: row.pagamentoStatus ?? "aberto",
+    pagoEm: row.pagoEm ? formatDateTime(row.pagoEm) : undefined,
+    pagoNaRetirada: Boolean(row.pagoNaRetirada),
   };
 }
 
@@ -264,6 +302,10 @@ export async function findStore(): Promise<Store> {
       renovacoes: row.renovacoes ?? undefined,
       contratoAssinaturaUrl: row.contratoAssinaturaUrl ?? undefined,
       contratoAssinadoEm: row.contratoAssinadoEm ? formatDateTime(row.contratoAssinadoEm) : undefined,
+      valorDiaria: row.valorDiaria ?? undefined,
+      pagamentoStatus: row.pagamentoStatus ?? "aberto",
+      pagoEm: row.pagoEm ? formatDateTime(row.pagoEm) : undefined,
+      pagoNaRetirada: Boolean(row.pagoNaRetirada),
     })),
     transferServices: transferRows.map(({ createdAt: _c, ...row }) => ({
       ...row,
@@ -631,18 +673,16 @@ export async function updateClient(id: string, input: Omit<Client, "id" | "updat
 
 export async function insertRental(input: Omit<Rental, "id" | "status">) {
   const id = randomUUID();
-  const rates = await getUsdRates();
-  const aluguelSnap = applyUsdRates(input.valorAluguel, input.moeda, rates);
-  const seguroSnap =
-    input.seguroValor != null && input.seguroValor > 0
-      ? applyUsdRates(input.seguroValor, input.moeda, rates)
-      : null;
   await db.transaction(async (tx) => {
     const {
       prazoIndeterminado,
       renovacoes,
       contratoAssinaturaUrl: _assinatura,
       contratoAssinadoEm: _assinadoEm,
+      valorDiaria,
+      pagamentoStatus: _pag,
+      pagoEm: _pagoEm,
+      pagoNaRetirada: _pagoRet,
       ...rentalFields
     } = input;
     await tx.insert(rentals).values({
@@ -657,39 +697,11 @@ export async function insertRental(input: Omit<Rental, "id" | "status">) {
       vistoriaDevolucao: input.vistoriaDevolucao ?? null,
       prazoIndeterminado: prazoIndeterminado ?? false,
       renovacoes: renovacoes ?? null,
+      valorDiaria: valorDiaria ?? null,
+      pagamentoStatus: "aberto",
+      pagoNaRetirada: false,
     });
     await tx.update(vehicles).set({ disponivel: false }).where(eq(vehicles.id, input.veiculoId));
-    const [vehicle] = await tx
-      .select({ modelo: vehicles.modelo })
-      .from(vehicles)
-      .where(eq(vehicles.id, input.veiculoId))
-      .limit(1);
-    await tx.insert(financeEntries).values({
-      id: randomUUID(),
-      data: input.dataRetirada,
-      descricao: `Aluguel ${vehicle?.modelo ?? ""}`.trim(),
-      valor: input.valorAluguel,
-      moeda: input.moeda,
-      tipo: "entrada",
-      categoria: "aluguel",
-      manual: false,
-      veiculoId: input.veiculoId,
-      ...usdColumns(aluguelSnap),
-    });
-    if (seguroSnap && input.seguroValor != null && input.seguroValor > 0) {
-      await tx.insert(financeEntries).values({
-        id: randomUUID(),
-        data: input.dataRetirada,
-        descricao: `Seguro locação — ${vehicle?.modelo ?? ""}`.trim(),
-        valor: input.seguroValor,
-        moeda: input.moeda,
-        tipo: "entrada",
-        categoria: "seguro",
-        manual: false,
-        veiculoId: input.veiculoId,
-        ...usdColumns(seguroSnap),
-      });
-    }
   });
   return id;
 }
@@ -830,6 +842,7 @@ export async function deliverRental(
   id: string,
   inspection: InspectionOut,
   usuario: string,
+  pagarAgora: boolean,
 ) {
   if (inspection.km == null || Number.isNaN(inspection.km) || inspection.km < 0) {
     throw new Error("Informe a quilometragem da retirada");
@@ -840,7 +853,8 @@ export async function deliverRental(
   if (!inspection.fotos?.length) {
     throw new Error("Anexe ao menos uma foto do veículo na retirada");
   }
-  let coupon: Coupon | undefined;
+  const rates = await getUsdRates();
+  let coupon: Coupon | null = null;
   await db.transaction(async (tx) => {
     const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).limit(1);
     if (!rental) throw new Error("Locação não encontrada");
@@ -850,7 +864,7 @@ export async function deliverRental(
     }
 
     const [vehicleKm] = await tx
-      .select({ kmAtual: vehicles.kmAtual })
+      .select({ kmAtual: vehicles.kmAtual, modelo: vehicles.modelo })
       .from(vehicles)
       .where(eq(vehicles.id, rental.veiculoId))
       .limit(1);
@@ -860,36 +874,88 @@ export async function deliverRental(
       );
     }
 
+    const today = new Date().toISOString().slice(0, 10);
+    const jaPago = rental.pagamentoStatus === "pago";
+    const cobrarAgora = pagarAgora && !jaPago;
+
     await tx
       .update(rentals)
-      .set({ status: "entregue", vistoriaRetirada: inspection })
+      .set({
+        status: "entregue",
+        vistoriaRetirada: inspection,
+        ...(cobrarAgora
+          ? {
+              pagamentoStatus: "pago" as const,
+              pagoEm: new Date(),
+              pagoNaRetirada: true,
+            }
+          : {}),
+      })
       .where(eq(rentals.id, id));
     await tx
       .update(vehicles)
       .set({ disponivel: false, kmAtual: inspection.km })
       .where(eq(vehicles.id, rental.veiculoId));
 
-    const { vehicle, client } = await loadCouponParties(tx, rental);
-    const draft = buildDeliveryCouponDraft(
-      { ...couponRental(rental), vistoriaRetirada: inspection, status: "entregue" },
-      client,
-      vehicle,
-      inspection,
-    );
-    coupon = await insertCoupon(tx, {
-      ...draft,
-      rentalId: rental.id,
-      emitidoPor: usuario,
-    });
+    if (cobrarAgora) {
+      await bookIncome(tx, {
+        data: today,
+        descricao: `Aluguel ${vehicleKm?.modelo ?? ""}`.trim(),
+        valor: rental.valorAluguel,
+        moeda: rental.moeda,
+        categoria: "aluguel",
+        veiculoId: rental.veiculoId,
+        rates,
+      });
+      if (rental.seguroValor != null && rental.seguroValor > 0) {
+        await bookIncome(tx, {
+          data: today,
+          descricao: `Seguro locação — ${vehicleKm?.modelo ?? ""}`.trim(),
+          valor: rental.seguroValor,
+          moeda: rental.moeda,
+          categoria: "seguro",
+          veiculoId: rental.veiculoId,
+          rates,
+        });
+      }
+    }
+
+    if (pagarAgora || jaPago) {
+      const { vehicle, client } = await loadCouponParties(tx, rental);
+      const draft = buildDeliveryCouponDraft(
+        {
+          ...couponRental(rental),
+          vistoriaRetirada: inspection,
+          status: "entregue",
+          pagamentoStatus: pagarAgora || jaPago ? "pago" : rental.pagamentoStatus,
+          pagoNaRetirada: cobrarAgora || rental.pagoNaRetirada,
+        },
+        client,
+        vehicle,
+        inspection,
+      );
+      coupon = await insertCoupon(tx, {
+        ...draft,
+        rentalId: rental.id,
+        emitidoPor: usuario,
+      });
+    }
   });
-  if (!coupon) throw new Error("Falha ao emitir cupom");
   return { coupon };
 }
+
+export type ReturnRentalPayment = {
+  dataCorreta: boolean;
+  dataSaidaReal?: string;
+  valorAluguelAjustado?: number;
+  confirmarPagamento: boolean;
+};
 
 export async function returnRental(
   id: string,
   inspection: InspectionIn,
   usuario: string,
+  payment: ReturnRentalPayment,
 ) {
   if (inspection.km == null || Number.isNaN(inspection.km) || inspection.km < 0) {
     throw new Error("Informe a quilometragem da devolução");
@@ -900,7 +966,10 @@ export async function returnRental(
   if (!inspection.fotos?.length) {
     throw new Error("Anexe ao menos uma foto do veículo na devolução");
   }
-  const rates = inspection.taxa > 0 ? await getUsdRates() : null;
+  if (!payment.confirmarPagamento) {
+    throw new Error("Confirme o pagamento para fechar a locação");
+  }
+  const rates = await getUsdRates();
   let coupon: Coupon | null = null;
   await db.transaction(async (tx) => {
     const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).limit(1);
@@ -914,6 +983,68 @@ export async function returnRental(
       );
     }
 
+    let nextSaida = rental.dataSaida;
+    let nextAluguel = rental.valorAluguel;
+    if (!payment.dataCorreta) {
+      const real = payment.dataSaidaReal?.trim() ?? "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(real)) {
+        throw new Error("Informe a data real de devolução");
+      }
+      if (real < rental.dataRetirada) {
+        throw new Error("A devolução não pode ser antes da retirada");
+      }
+      nextSaida = real;
+      const mapped = couponRental(rental);
+      const daily = rentalDailyRate(mapped);
+      nextAluguel =
+        payment.valorAluguelAjustado != null && payment.valorAluguelAjustado >= 0
+          ? roundMoney(payment.valorAluguelAjustado)
+          : rentalTotalFromDaily(daily, rental.dataRetirada, nextSaida);
+    }
+
+    const due = rentalAmountDueNow(
+      {
+        valorAluguel: rental.valorAluguel,
+        seguroValor: rental.seguroValor ?? undefined,
+        pagamentoStatus: rental.pagamentoStatus ?? "aberto",
+      },
+      { valorAluguel: nextAluguel, taxa: inspection.taxa },
+    );
+
+    const [vehicleRow] = await tx
+      .select({ modelo: vehicles.modelo, placa: vehicles.placa })
+      .from(vehicles)
+      .where(eq(vehicles.id, rental.veiculoId))
+      .limit(1);
+    const today = new Date().toISOString().slice(0, 10);
+    await bookIncome(tx, {
+      data: today,
+      descricao: `Aluguel ${vehicleRow?.modelo ?? ""}`.trim(),
+      valor: due.aluguel,
+      moeda: rental.moeda,
+      categoria: "aluguel",
+      veiculoId: rental.veiculoId,
+      rates,
+    });
+    await bookIncome(tx, {
+      data: today,
+      descricao: `Seguro locação — ${vehicleRow?.modelo ?? ""}`.trim(),
+      valor: due.seguro,
+      moeda: rental.moeda,
+      categoria: "seguro",
+      veiculoId: rental.veiculoId,
+      rates,
+    });
+    await bookIncome(tx, {
+      data: today,
+      descricao: `Taxa não conformidade — ${vehicleRow?.placa ?? ""}`.trim(),
+      valor: due.taxa,
+      moeda: rental.moeda,
+      categoria: "taxa",
+      veiculoId: rental.veiculoId,
+      rates,
+    });
+
     const caucaoStatus =
       inspection.semAvarias && rental.caucaoValor ? "devolvido" : rental.caucaoStatus;
     await tx
@@ -922,36 +1053,34 @@ export async function returnRental(
         status: "devolvido",
         vistoriaDevolucao: inspection,
         caucaoStatus,
+        dataSaida: nextSaida,
+        valorAluguel: nextAluguel,
+        prazoIndeterminado: false,
+        pagamentoStatus: "pago",
+        pagoEm: rental.pagoEm ?? new Date(),
+        pagoNaRetirada: Boolean(rental.pagoNaRetirada),
       })
       .where(eq(rentals.id, id));
     await tx
       .update(vehicles)
       .set({ disponivel: true, kmAtual: inspection.km })
       .where(eq(vehicles.id, rental.veiculoId));
-    if (inspection.taxa > 0) {
-      const [vehicle] = await tx
-        .select({ placa: vehicles.placa })
-        .from(vehicles)
-        .where(eq(vehicles.id, rental.veiculoId))
-        .limit(1);
-      await tx.insert(financeEntries).values({
-        id: randomUUID(),
-        data: new Date().toISOString().slice(0, 10),
-        descricao: `Taxa não conformidade — ${vehicle?.placa ?? ""}`.trim(),
-        valor: inspection.taxa,
-        moeda: rental.moeda,
-        tipo: "entrada",
-        categoria: "taxa",
-        manual: false,
-        veiculoId: rental.veiculoId,
-        ...usdColumns(applyUsdRates(inspection.taxa, rental.moeda, rates!)),
-      });
+
+    if (due.total > 0) {
       const { vehicle: couponVeh, client } = await loadCouponParties(tx, rental);
-      const draft = buildReturnFeeCouponDraft(
-        { ...couponRental(rental), vistoriaDevolucao: inspection, caucaoStatus: caucaoStatus ?? undefined },
+      const draft = buildReturnSettlementCouponDraft(
+        {
+          ...couponRental(rental),
+          dataSaida: nextSaida,
+          valorAluguel: nextAluguel,
+          vistoriaDevolucao: inspection,
+          caucaoStatus: caucaoStatus ?? undefined,
+          pagamentoStatus: "pago",
+        },
         client,
         couponVeh,
         inspection,
+        due,
       );
       if (draft) {
         coupon = await insertCoupon(tx, {
@@ -1246,6 +1375,12 @@ export async function renewRental(input: RenewRentalInput) {
         prazoIndeterminado: input.prazoIndeterminado,
         renovacoes: historico,
         valorAluguel: input.valor && input.valor > 0 ? input.valor : rental.valorAluguel,
+        ...(input.valor && input.valor > 0
+          ? {
+              pagamentoStatus: "pago" as const,
+              pagoEm: rental.pagoEm ?? new Date(),
+            }
+          : {}),
       })
       .where(eq(rentals.id, input.id));
 

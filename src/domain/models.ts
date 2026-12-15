@@ -291,7 +291,14 @@ export interface Rental {
   renovacoes?: RentalRenewal[];
   contratoAssinaturaUrl?: string;
   contratoAssinadoEm?: string;
+  /** Diária usada para recalcular o aluguel se a data de volta mudar. */
+  valorDiaria?: number;
+  pagamentoStatus?: PagamentoStatus;
+  pagoEm?: string;
+  pagoNaRetirada?: boolean;
 }
+
+export type PagamentoStatus = "aberto" | "pago";
 
 export type CouponKind = "entrega" | "renovacao" | "devolucao" | "translato";
 
@@ -598,6 +605,32 @@ export function rentalBillableDays(retirada: string, saida: string): number {
 
 export function rentalTotalFromDaily(valorDiaria: number, retirada: string, saida: string): number {
   return Math.round(valorDiaria * rentalBillableDays(retirada, saida) * 100) / 100;
+}
+
+function roundMoney(value: number) {
+  return Math.round(value * 100) / 100;
+}
+
+export function rentalDailyRate(
+  rental: Pick<Rental, "valorAluguel" | "valorDiaria" | "dataRetirada" | "dataSaida">,
+): number {
+  if (rental.valorDiaria != null && rental.valorDiaria > 0) return rental.valorDiaria;
+  const days = rentalBillableDays(rental.dataRetirada, rental.dataSaida);
+  return roundMoney(rental.valorAluguel / Math.max(1, days));
+}
+
+/** Quanto cobrar agora na devolução (aluguel pendente/extra + seguro se aberto + taxa). */
+export function rentalAmountDueNow(
+  rental: Pick<Rental, "valorAluguel" | "seguroValor" | "pagamentoStatus">,
+  opts: { valorAluguel: number; taxa: number },
+): { aluguel: number; seguro: number; taxa: number; total: number } {
+  const taxa = roundMoney(Math.max(0, opts.taxa));
+  const pago = rental.pagamentoStatus === "pago";
+  const aluguel = pago
+    ? roundMoney(Math.max(0, opts.valorAluguel - rental.valorAluguel))
+    : roundMoney(Math.max(0, opts.valorAluguel));
+  const seguro = pago ? 0 : roundMoney(rental.seguroValor ?? 0);
+  return { aluguel, seguro, taxa, total: roundMoney(aluguel + seguro + taxa) };
 }
 
 function parseIsoDateUtc(value: string): number | null {

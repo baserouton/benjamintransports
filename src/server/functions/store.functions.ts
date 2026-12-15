@@ -328,6 +328,7 @@ export const deliverRentalFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
       id: z.string().min(1).max(36),
+      pagarAgora: z.boolean(),
       inspection: z.object({
         tanque: z.boolean(),
         limpo: z.boolean(),
@@ -362,6 +363,10 @@ export const returnRentalFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
       id: z.string().min(1).max(36),
+      dataCorreta: z.boolean(),
+      dataSaidaReal: dateSchema.optional(),
+      valorAluguelAjustado: z.number().nonnegative().optional(),
+      confirmarPagamento: z.literal(true),
       inspection: z.object({
         tanque: z.boolean(),
         limpo: z.boolean(),

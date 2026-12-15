@@ -8,6 +8,10 @@ import {
   notifyStoreChanged,
   fmtMoney,
   logAction,
+  rentalAmountDueNow,
+  rentalBillableDays,
+  rentalDailyRate,
+  rentalTotalFromDaily,
   COUPON_KIND_LABELS,
   type Coupon,
 } from "@/lib/data-store";
@@ -29,6 +33,7 @@ import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -76,6 +81,14 @@ function daysBetween(a: Date, b: Date) {
   return Math.round((b.getTime() - a.getTime()) / 86400000);
 }
 
+function isoToday() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 function RentalDetail() {
   const { t, lang } = useI18n();
   const { id } = Route.useParams();
@@ -108,6 +121,11 @@ function RentalDetail() {
   const [renewValor, setRenewValor] = useState<number | "">("");
   const [renewing, setRenewing] = useState(false);
   const [signing, setSigning] = useState(false);
+  const [payAtPickup, setPayAtPickup] = useState<"agora" | "depois" | "">("");
+  const [returnStep, setReturnStep] = useState<null | "date" | "adjust" | "pay">(null);
+  const [realReturnDate, setRealReturnDate] = useState(isoToday);
+  const [adjustedAluguel, setAdjustedAluguel] = useState<number | "">("");
+  const [dateCorrect, setDateCorrect] = useState(true);
 
   const today = useMemo(() => {
     const d = new Date();
@@ -169,6 +187,15 @@ function RentalDetail() {
     (f) => f.veiculoId === r.veiculoId && f.data >= r.dataRetirada,
   );
   const totalCliente = r.valorAluguel + (r.seguroValor ?? 0) + (r.caucaoValor ?? 0);
+  const daily = rentalDailyRate(r);
+  const suggestedAluguel = rentalTotalFromDaily(daily, r.dataRetirada, realReturnDate);
+  const nextAluguel = dateCorrect
+    ? r.valorAluguel
+    : adjustedAluguel === ""
+      ? suggestedAluguel
+      : Number(adjustedAluguel);
+  const dueNow = rentalAmountDueNow(r, { valorAluguel: nextAluguel, taxa: Number(insp.taxa) || 0 });
+  const adjustedDays = rentalBillableDays(r.dataRetirada, dateCorrect ? r.dataSaida : realReturnDate);
 
   const markDelivered = async () => {
     if (outInsp.km === "" || Number(outInsp.km) < 0) {
@@ -187,6 +214,12 @@ function RentalDetail() {
       toast.error(t("signatureRequired"));
       return;
     }
+    const invoiceOpen = r.pagamentoStatus !== "pago";
+    if (invoiceOpen && !payAtPickup) {
+      toast.error(t("choosePaymentMoment"));
+      return;
+    }
+    const pagarAgora = invoiceOpen ? payAtPickup === "agora" : true;
     setBusy(true);
     try {
       const odoImage = await fileToDataUrl(outPhoto.file);
@@ -198,6 +231,7 @@ function RentalDetail() {
       const delivered = await deliverRentalFn({
         data: {
           id: r.id,
+          pagarAgora,
           inspection: {
             tanque: outInsp.tanque,
             limpo: outInsp.limpo,
@@ -225,7 +259,7 @@ function RentalDetail() {
     }
   };
 
-  const closeRental = async () => {
+  const startReturnWizard = () => {
     if (insp.km === "" || Number(insp.km) < 0) {
       toast.error("Informe a quilometragem atual do odômetro.");
       return;
@@ -238,6 +272,35 @@ function RentalDetail() {
       toast.error("Anexe ao menos uma foto do veículo na devolução.");
       return;
     }
+    setRealReturnDate(isoToday());
+    setAdjustedAluguel("");
+    setDateCorrect(true);
+    setReturnStep("date");
+  };
+
+  const submitReturn = async (dataCorreta: boolean) => {
+    if (!inPhoto) return;
+    const nextSaida = dataCorreta ? r.dataSaida : realReturnDate;
+    if (!dataCorreta) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(realReturnDate)) {
+        toast.error(t("realReturnDate"));
+        return;
+      }
+      if (realReturnDate < r.dataRetirada) {
+        toast.error(
+          lang === "pt"
+            ? "A devolução não pode ser antes da retirada."
+            : "Retour kan niet vóór ophalen zijn.",
+        );
+        return;
+      }
+    }
+    const daily = rentalDailyRate(r);
+    const nextAluguel = dataCorreta
+      ? r.valorAluguel
+      : adjustedAluguel === ""
+        ? rentalTotalFromDaily(daily, r.dataRetirada, nextSaida)
+        : Number(adjustedAluguel);
     setBusy(true);
     try {
       const odoImage = await fileToDataUrl(inPhoto.file);
@@ -249,6 +312,10 @@ function RentalDetail() {
       const returned = await returnRentalFn({
         data: {
           id: r.id,
+          dataCorreta,
+          dataSaidaReal: dataCorreta ? undefined : nextSaida,
+          valorAluguelAjustado: dataCorreta ? undefined : nextAluguel,
+          confirmarPagamento: true,
           inspection: {
             tanque: insp.tanque,
             limpo: insp.limpo,
@@ -270,6 +337,7 @@ function RentalDetail() {
       inCarPhotos.forEach((p) => URL.revokeObjectURL(p.preview));
       setInPhoto(null);
       setInCarPhotos([]);
+      setReturnStep(null);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Não foi possível fechar a locação");
     } finally {
@@ -503,6 +571,11 @@ function RentalDetail() {
               value={fmtMoney(totalCliente, r.moeda)}
               sub={lang === "pt" ? `${duracao} dias · ${r.moeda}` : `${duracao}d · ${r.moeda}`}
             />
+          </div>
+          <div className="mt-4">
+            <Badge variant={r.pagamentoStatus === "pago" ? "secondary" : "outline"}>
+              {t("paymentStatus")}: {r.pagamentoStatus === "pago" ? t("paymentPaid") : t("paymentOpen")}
+            </Badge>
           </div>
 
           {(r.renovacoes?.length ?? 0) > 0 && (
@@ -933,6 +1006,33 @@ function RentalDetail() {
                 />
               )}
             </div>
+            {r.pagamentoStatus !== "pago" && (
+              <div className="rounded-md border border-border p-4 space-y-3">
+                <div className="text-[11px] uppercase tracking-widest text-muted-foreground">
+                  {t("paymentStatus")}
+                </div>
+                <p className="text-sm">{t("choosePaymentMoment")}</p>
+                <RadioGroup
+                  value={payAtPickup || undefined}
+                  onValueChange={(v) => setPayAtPickup(v as "agora" | "depois")}
+                  className="gap-3"
+                >
+                  <label className="flex items-start gap-3 rounded-md border border-border p-3 cursor-pointer has-[[data-state=checked]]:border-primary">
+                    <RadioGroupItem value="agora" className="mt-0.5" />
+                    <span>
+                      <span className="block text-sm font-medium">{t("payNowAtPickup")}</span>
+                      <span className="block text-xs text-muted-foreground">
+                        {fmtMoney(r.valorAluguel + (r.seguroValor ?? 0), r.moeda)}
+                      </span>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-3 rounded-md border border-border p-3 cursor-pointer has-[[data-state=checked]]:border-primary">
+                    <RadioGroupItem value="depois" className="mt-0.5" />
+                    <span className="text-sm font-medium">{t("payLaterAtReturn")}</span>
+                  </label>
+                </RadioGroup>
+              </div>
+            )}
             <div className="flex flex-col items-end gap-2">
               {!r.contratoAssinaturaUrl && (
                 <p className="text-xs text-muted-foreground">{t("signatureRequired")}</p>
@@ -1042,7 +1142,7 @@ function RentalDetail() {
               onChange={setInCarPhotos}
             />
             <div className="flex justify-end">
-              <Button onClick={closeRental} disabled={busy}>
+              <Button onClick={startReturnWizard} disabled={busy}>
                 {busy
                   ? lang === "pt"
                     ? "Salvando..."
@@ -1110,6 +1210,136 @@ function RentalDetail() {
             </Button>
             <Button onClick={() => void saveRenewal()} disabled={renewing}>
               {renewing ? "…" : t("save")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={returnStep === "date"} onOpenChange={(open) => !open && setReturnStep(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("returnDateCorrect")}</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            {t("plannedReturnDate")}: <span className="font-medium text-foreground">{r.dataSaida}</span>
+          </p>
+          <DialogFooter className="gap-2 sm:justify-between">
+            <Button
+              variant="outline"
+              onClick={() => {
+                setDateCorrect(false);
+                setAdjustedAluguel(suggestedAluguel);
+                setReturnStep("adjust");
+              }}
+            >
+              {t("no")}
+            </Button>
+            <Button
+              onClick={() => {
+                setDateCorrect(true);
+                setReturnStep("pay");
+              }}
+            >
+              {t("yes")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={returnStep === "adjust"} onOpenChange={(open) => !open && setReturnStep(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("realReturnDate")}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              {t("plannedReturnDate")}: {r.dataSaida}
+            </p>
+            <div className="space-y-1.5">
+              <Label>{t("realReturnDate")}</Label>
+              <Input
+                type="date"
+                value={realReturnDate}
+                min={r.dataRetirada}
+                onChange={(e) => {
+                  setRealReturnDate(e.target.value);
+                  setAdjustedAluguel(
+                    rentalTotalFromDaily(daily, r.dataRetirada, e.target.value || r.dataRetirada),
+                  );
+                }}
+              />
+            </div>
+            <p className="text-sm text-muted-foreground">
+              {t("dailyRate")}: {fmtMoney(daily, r.moeda)} · {t("billableDays")}: {adjustedDays}
+            </p>
+            <div className="space-y-1.5">
+              <Label>{t("adjustedRentalValue")}</Label>
+              <Input
+                type="number"
+                min="0"
+                step="0.01"
+                value={adjustedAluguel}
+                onChange={(e) =>
+                  setAdjustedAluguel(e.target.value === "" ? "" : Number(e.target.value))
+                }
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setReturnStep("date")}>
+              {t("back")}
+            </Button>
+            <Button onClick={() => setReturnStep("pay")}>{t("continue")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={returnStep === "pay"} onOpenChange={(open) => !open && setReturnStep(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{dueNow.total > 0 ? t("amountDueNow") : t("confirmReceipt")}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            {dueNow.total === 0 ? (
+              <p className="text-muted-foreground">{t("alreadyPaidNoExtra")}</p>
+            ) : (
+              <ul className="divide-y divide-border rounded-md border border-border">
+                {dueNow.aluguel > 0 && (
+                  <li className="flex justify-between px-3 py-2">
+                    <span>
+                      {r.pagamentoStatus === "pago" ? t("extraRentalCharge") : t("rentalCharge")}
+                    </span>
+                    <span className="font-medium">{fmtMoney(dueNow.aluguel, r.moeda)}</span>
+                  </li>
+                )}
+                {dueNow.seguro > 0 && (
+                  <li className="flex justify-between px-3 py-2">
+                    <span>{t("insuranceCharge")}</span>
+                    <span className="font-medium">{fmtMoney(dueNow.seguro, r.moeda)}</span>
+                  </li>
+                )}
+                {dueNow.taxa > 0 && (
+                  <li className="flex justify-between px-3 py-2">
+                    <span>{t("nonComplianceFee")}</span>
+                    <span className="font-medium">{fmtMoney(dueNow.taxa, r.moeda)}</span>
+                  </li>
+                )}
+                <li className="flex justify-between px-3 py-2 font-medium">
+                  <span>{t("amountDueNow")}</span>
+                  <span>{fmtMoney(dueNow.total, r.moeda)}</span>
+                </li>
+              </ul>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setReturnStep(dateCorrect ? "date" : "adjust")}
+            >
+              {t("back")}
+            </Button>
+            <Button onClick={() => void submitReturn(dateCorrect)} disabled={busy}>
+              {busy ? "…" : dueNow.total > 0 ? t("confirmPayment") : t("confirmReceipt")}
             </Button>
           </DialogFooter>
         </DialogContent>

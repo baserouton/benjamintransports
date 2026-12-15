@@ -184,26 +184,48 @@ export function buildRenewalCouponDraft(
   });
 }
 
-export function buildReturnFeeCouponDraft(
+export function buildReturnSettlementCouponDraft(
   rental: Rental,
   client: Client | null,
   vehicle: Vehicle | null,
   inspection: InspectionIn,
+  charge: { aluguel: number; seguro: number; taxa: number },
 ) {
-  if (!(inspection.taxa > 0)) return null;
+  const itens: CouponLine[] = [];
+  if (charge.aluguel > 0) {
+    itens.push({
+      descricao: "Aluguel na devolução",
+      descricaoNl: "Huur bij retour",
+      quantidade: 1,
+      unitario: charge.aluguel,
+      total: charge.aluguel,
+    });
+  }
+  if (charge.seguro > 0) {
+    const obs = rental.seguroObs ? ` (${rental.seguroObs})` : "";
+    itens.push({
+      descricao: `Seguro adicional${obs}`,
+      descricaoNl: `Aanvullende verzekering${obs}`,
+      quantidade: 1,
+      unitario: charge.seguro,
+      total: charge.seguro,
+    });
+  }
+  if (charge.taxa > 0) {
+    itens.push({
+      descricao: "Taxa de não conformidade na devolução",
+      descricaoNl: "Boete non-conformiteit bij retour",
+      quantidade: 1,
+      unitario: charge.taxa,
+      total: charge.taxa,
+    });
+  }
+  if (itens.length === 0) return null;
   const kmSaida = rental.vistoriaRetirada?.km;
   return buildCouponDraft({
     tipo: "devolucao",
     moeda: rental.moeda,
-    itens: [
-      {
-        descricao: "Taxa de não conformidade na devolução",
-        descricaoNl: "Boete non-conformiteit bij retour",
-        quantidade: 1,
-        unitario: inspection.taxa,
-        total: inspection.taxa,
-      },
-    ],
+    itens,
     rental,
     client,
     vehicle,
@@ -228,6 +250,20 @@ export function buildReturnFeeCouponDraft(
             status: inspection.semAvarias ? "devolvido" : (rental.caucaoStatus ?? "retido"),
           }
         : undefined,
+  });
+}
+
+export function buildReturnFeeCouponDraft(
+  rental: Rental,
+  client: Client | null,
+  vehicle: Vehicle | null,
+  inspection: InspectionIn,
+) {
+  if (!(inspection.taxa > 0)) return null;
+  return buildReturnSettlementCouponDraft(rental, client, vehicle, inspection, {
+    aluguel: 0,
+    seguro: 0,
+    taxa: inspection.taxa,
   });
 }
 
