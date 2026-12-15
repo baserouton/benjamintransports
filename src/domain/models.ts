@@ -544,10 +544,11 @@ export interface UserAccount {
   ativo: boolean;
 }
 
-export const FINANCE_ONLY_LOGIN = "admin1";
+export const FINANCE_LOGINS = ["admin1", "admin4"] as const;
 
 export function canViewFinance(login?: string | null): boolean {
-  return login?.trim().toLowerCase() === FINANCE_ONLY_LOGIN;
+  const normalized = login?.trim().toLowerCase();
+  return Boolean(normalized && (FINANCE_LOGINS as readonly string[]).includes(normalized));
 }
 
 export interface ActivityLog {
