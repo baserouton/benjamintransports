@@ -443,6 +443,18 @@ export const createFinanceEntryFn = createServerFn({ method: "POST" })
     return createFinanceEntryHandler(data);
   });
 
+export const updateUserPasswordFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      userId: z.string().min(1).max(36),
+      password: z.string().min(6).max(200),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { updateUserPasswordHandler } = await import("./store.handlers.server");
+    return updateUserPasswordHandler(data);
+  });
+
 export const deleteFinanceEntryFn = createServerFn({ method: "POST" })
   .validator(z.object({ id: z.string().min(1).max(36) }))
   .handler(async ({ data }) => {

@@ -545,10 +545,15 @@ export interface UserAccount {
 }
 
 export const FINANCE_LOGINS = ["admin1", "admin4"] as const;
+export const SUPER_ADMIN_LOGIN = "admin1";
 
 export function canViewFinance(login?: string | null): boolean {
   const normalized = login?.trim().toLowerCase();
   return Boolean(normalized && (FINANCE_LOGINS as readonly string[]).includes(normalized));
+}
+
+export function canManageUsers(login?: string | null): boolean {
+  return login?.trim().toLowerCase() === SUPER_ADMIN_LOGIN;
 }
 
 export interface ActivityLog {

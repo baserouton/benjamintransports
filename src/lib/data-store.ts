@@ -44,6 +44,7 @@ export {
   TRANSFER_SERVICE_TYPE_LABELS,
   amountUsd,
   calcVehiclePayback,
+  canManageUsers,
   canViewFinance,
   fmtMoney,
   rentalAmountDueNow,

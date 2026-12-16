@@ -1,4 +1,5 @@
 import {
+  canManageUsers,
   canViewFinance,
   rentalTotalFromDaily,
   type Client,
@@ -13,6 +14,7 @@ import {
 import {
   authenticate,
   destroySession,
+  hashPassword,
   readSession,
   requireSession,
 } from "@/server/auth/auth.server";
@@ -38,6 +40,7 @@ import {
   insertVehicleCategory,
   setVehicleHidden,
   updateClient,
+  updateUserPassword,
   updateVehicle,
   updateVehicleCategory,
   type VehicleUpdateInput,
@@ -442,6 +445,25 @@ export async function createFinanceEntryHandler(
     },
   });
   return result;
+}
+
+export async function updateUserPasswordHandler(data: { userId: string; password: string }) {
+  const session = await requireSession();
+  if (!canManageUsers(session.login)) {
+    throw new Error("Sem permissão para alterar senhas");
+  }
+  const passwordHash = await hashPassword(data.password);
+  const result = await updateUserPassword(data.userId, passwordHash, {
+    actorUserId: session.userId,
+    keepSessionId: session.sessionId,
+  });
+  await insertActivityLog({
+    usuario: session.login,
+    acao: `Alterou a senha de ${result.login}`,
+    categoria: "usuario",
+    detalhes: { id: result.id, login: result.login },
+  });
+  return { ok: true, login: result.login };
 }
 
 export async function deleteFinanceEntryHandler(data: { id: string }) {

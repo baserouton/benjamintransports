@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import {
   buildDeliveryCouponDraft,
   buildRenewalCouponDraft,
@@ -41,6 +41,7 @@ import {
   financeEntries,
   maintenance,
   rentals,
+  sessions,
   transferServices,
   users,
   vehicleCategories,
@@ -1425,6 +1426,31 @@ export async function renewRental(input: RenewRentalInput) {
   });
 
   return { id: input.id, ...renewal, coupon };
+}
+
+export async function updateUserPassword(
+  userId: string,
+  passwordHash: string,
+  opts: { actorUserId: string; keepSessionId?: string },
+) {
+  const [user] = await db
+    .select({ id: users.id, login: users.login })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (!user) throw new Error("Usuário não encontrado");
+
+  await db.transaction(async (tx) => {
+    await tx.update(users).set({ passwordHash }).where(eq(users.id, user.id));
+    if (opts.keepSessionId && opts.actorUserId === user.id) {
+      await tx
+        .delete(sessions)
+        .where(and(eq(sessions.userId, user.id), ne(sessions.id, opts.keepSessionId)));
+    } else {
+      await tx.delete(sessions).where(eq(sessions.userId, user.id));
+    }
+  });
+  return { id: user.id, login: user.login };
 }
 
 export async function insertActivityLog(input: Omit<ActivityLog, "id" | "quando">) {
