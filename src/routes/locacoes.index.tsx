@@ -3,7 +3,8 @@ import { useMemo, useState } from "react";
 import { Plus, Search, Calendar, AlertTriangle, TrendingUp, Clock } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { useI18n } from "@/lib/i18n";
-import { useStore, fmtMoney, type RentalStatus } from "@/lib/data-store";
+import { useStore, canViewFinance, fmtMoney, type RentalStatus } from "@/lib/data-store";
+import { useCurrentUser } from "@/lib/current-user";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -36,8 +37,10 @@ function daysBetween(a: Date, b: Date) {
 
 function RentalsList() {
   const { t, lang } = useI18n();
+  const { user } = useCurrentUser();
   const s = useStore();
   const nav = useNavigate();
+  const showRevenue = canViewFinance(user?.login);
   const [q, setQ] = useState("");
   const [tab, setTab] = useState<"all" | RentalStatus>("all");
 
@@ -180,32 +183,33 @@ function RentalsList() {
           </div>
         </Card>
 
-        {/* Receita realizada (moeda dominante) + ticket médio */}
-        <Card className="p-5">
-          <div className="flex items-start justify-between">
-            <div>
-              <div className="text-[11px] uppercase tracking-widest text-muted-foreground">
-                {lang === "pt" ? "Receita ativa" : "Actieve omzet"}
+        {showRevenue && (
+          <Card className="p-5">
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="text-[11px] uppercase tracking-widest text-muted-foreground">
+                  {lang === "pt" ? "Receita ativa" : "Actieve omzet"}
+                </div>
+                <div className="text-3xl font-semibold tracking-tight mt-2 tabular-nums">
+                  {fmtMoney(receita[moedaDom] ?? 0, moedaDom)}
+                </div>
+                <div className="text-xs text-muted-foreground mt-1">
+                  {lang === "pt" ? "Ticket médio" : "Gem. ticket"}: {fmtMoney(ticketMedio, moedaDom)}
+                </div>
               </div>
-              <div className="text-3xl font-semibold tracking-tight mt-2 tabular-nums">
-                {fmtMoney(receita[moedaDom] ?? 0, moedaDom)}
-              </div>
-              <div className="text-xs text-muted-foreground mt-1">
-                {lang === "pt" ? "Ticket médio" : "Gem. ticket"}: {fmtMoney(ticketMedio, moedaDom)}
+              <div className="h-10 w-10 rounded-md bg-muted grid place-items-center">
+                <TrendingUp className="h-5 w-5 text-muted-foreground" />
               </div>
             </div>
-            <div className="h-10 w-10 rounded-md bg-muted grid place-items-center">
-              <TrendingUp className="h-5 w-5 text-muted-foreground" />
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {(["SRD", "USD", "EUR"] as const).map((m) => (
+                <Badge key={m} variant={m === moedaDom ? "default" : "outline"} className="rounded-sm font-mono text-[10px]">
+                  {fmtMoney(receita[m] ?? 0, m)}
+                </Badge>
+              ))}
             </div>
-          </div>
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {(["SRD", "USD", "EUR"] as const).map((m) => (
-              <Badge key={m} variant={m === moedaDom ? "default" : "outline"} className="rounded-sm font-mono text-[10px]">
-                {fmtMoney(receita[m] ?? 0, m)}
-              </Badge>
-            ))}
-          </div>
-        </Card>
+          </Card>
+        )}
       </div>
 
       {/* Painel: próximas devoluções */}
